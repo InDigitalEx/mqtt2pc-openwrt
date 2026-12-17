@@ -94,7 +94,7 @@ find bin/packages -name 'mqtt2pc-openwrt*.apk'
 ### Шаг 2. Установка пакета и генерация SSH-ключа на OpenWrt
 ```sh
 scp mqtt2pc-openwrt-*.apk root@192.168.1.1:/tmp/
-ssh root@192.168.1.1 "apk -U add mosquitto-client-nossl etherwake && apk --allow-untrusted add /tmp/mqtt2pc-openwrt-*.apk"
+ssh root@192.168.1.1 "apk -U add mosquitto-client-nossl etherwake  # или mosquitto-client-ssl, если уже стоит SSL-версия && apk --allow-untrusted add /tmp/mqtt2pc-openwrt-*.apk"
 ```
 Сгенерируйте ключ для доступа к ПК (или используйте готовый):
 ```sh

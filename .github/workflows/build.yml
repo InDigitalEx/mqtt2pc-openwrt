@@ -48,7 +48,7 @@ jobs:
           SDK_DIR="$RUNNER_TEMP/sdk"
           cd "$SDK_DIR"
           ./scripts/feeds update -a
-          ./scripts/feeds install -a
+          ./scripts/feeds install liblua luci-base mosquitto-client-nossl mosquitto-client-ssl etherwake
           mkdir -p package/mqtt2pc-openwrt
           cp -a "$GITHUB_WORKSPACE/Makefile" "$GITHUB_WORKSPACE/root" "$GITHUB_WORKSPACE/htdocs" package/mqtt2pc-openwrt/
           chmod 755 \
@@ -60,12 +60,12 @@ jobs:
         run: |
           cd "$RUNNER_TEMP/sdk"
           make defconfig
-          # Собираем в несколько потоков; если упадет — выводим подробный лог V=s
-          make -j$(nproc) package/mqtt2pc-openwrt/compile || make -j1 package/mqtt2pc-openwrt/compile V=s
+          # Ensure lua.h is staged before lucihttp builds liblucihttp-lua
+          make package/lua/compile V=s || true
+          make package/mqtt2pc-openwrt/compile V=s
           mkdir -p "$GITHUB_WORKSPACE/dist"
           find bin/packages -name 'mqtt2pc-openwrt*.apk' -exec cp -v {} "$GITHUB_WORKSPACE/dist/" \;
           ls -lh "$GITHUB_WORKSPACE/dist/"
-
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4

@@ -1,0 +1,72 @@
+name: Build OpenWrt APK
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-24.04
+    env:
+      OPENWRT_VERSION: "25.12.5"
+      SDK_TARGET: "x86"
+      SDK_SUBTARGET: "64"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang flex bison g++ gawk gettext git \
+            libncurses-dev libssl-dev python3-setuptools rsync swig \
+            unzip zlib1g-dev file wget zstd jq ca-certificates
+
+      - name: Download and extract OpenWrt SDK
+        run: |
+          BASE_URL="https://downloads.openwrt.org/releases/${OPENWRT_VERSION}/targets/${SDK_TARGET}/${SDK_SUBTARGET}"
+          SDK_FILE=$(wget -qO- "${BASE_URL}/" | grep -oE 'openwrt-sdk-[^"]+\.tar\.(zst|xz)' | head -n1)
+          if [ -z "$SDK_FILE" ]; then
+            echo "Could not resolve SDK archive name from ${BASE_URL}/"
+            exit 1
+          fi
+          echo "Downloading ${SDK_FILE}..."
+          wget -q "${BASE_URL}/${SDK_FILE}"
+          mkdir -p "$RUNNER_TEMP/sdk"
+          tar -xf "${SDK_FILE}" -C "$RUNNER_TEMP/sdk" --strip-components=1
+
+      - name: Prepare package and feeds
+        run: |
+          SDK_DIR="$RUNNER_TEMP/sdk"
+          cd "$SDK_DIR"
+          ./scripts/feeds update packages luci
+          ./scripts/feeds install luci-base mosquitto-client-nossl etherwake
+          mkdir -p package/mqtt2pc-openwrt
+          cp -a "$GITHUB_WORKSPACE/Makefile" "$GITHUB_WORKSPACE/root" "$GITHUB_WORKSPACE/htdocs" package/mqtt2pc-openwrt/
+          chmod 755 \
+            package/mqtt2pc-openwrt/root/usr/bin/mqtt2pc \
+            package/mqtt2pc-openwrt/root/etc/init.d/mqtt2pc \
+            package/mqtt2pc-openwrt/root/etc/uci-defaults/40_mqtt2pc-openwrt
+
+      - name: Compile mqtt2pc-openwrt APK
+        run: |
+          cd "$RUNNER_TEMP/sdk"
+          make defconfig
+          make package/mqtt2pc-openwrt/compile V=s
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          find bin/packages -name 'mqtt2pc-openwrt*.apk' -exec cp -v {} "$GITHUB_WORKSPACE/dist/" \;
+          ls -lh "$GITHUB_WORKSPACE/dist/"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mqtt2pc-openwrt-openwrt-25.12.5-apk
+          path: dist/*.apk

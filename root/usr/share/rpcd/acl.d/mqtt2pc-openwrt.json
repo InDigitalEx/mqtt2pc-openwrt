@@ -1,0 +1,11 @@
+{
+	"mqtt2pc-openwrt": {
+		"description": "Grant UCI access for MQTT2PC configuration",
+		"read": {
+			"uci": [ "mqtt2pc" ]
+		},
+		"write": {
+			"uci": [ "mqtt2pc" ]
+		}
+	}
+}

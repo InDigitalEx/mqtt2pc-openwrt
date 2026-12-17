@@ -1,0 +1,14 @@
+{
+	"admin/services/mqtt2pc": {
+		"title": "MQTT2PC",
+		"order": 90,
+		"action": {
+			"type": "view",
+			"path": "mqtt2pc/main"
+		},
+		"depends": {
+			"acl": [ "mqtt2pc-openwrt" ],
+			"uci": { "mqtt2pc": true }
+		}
+	}
+}

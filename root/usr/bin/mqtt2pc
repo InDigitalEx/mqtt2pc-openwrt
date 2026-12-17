@@ -1,0 +1,489 @@
+#!/bin/sh
+
+. /lib/functions.sh
+
+TAG="mqtt2pc"
+FIFO=""
+SUB_PID=""
+DEBUG=0
+
+TEST_MODE=0
+
+log_info() {
+	logger -t "$TAG" "$*"
+	[ "$TEST_MODE" -eq 1 ] && echo "[$TAG] $*"
+}
+
+log_debug() {
+	if [ "$DEBUG" -eq 1 ]; then
+		logger -t "$TAG" "[debug] $*"
+		[ "$TEST_MODE" -eq 1 ] && echo "[$TAG][debug] $*"
+	fi
+}
+
+cleanup() {
+	trap - INT TERM EXIT
+	if [ -n "$SUB_PID" ] && kill -0 "$SUB_PID" 2>/dev/null; then
+		kill "$SUB_PID" 2>/dev/null
+		wait "$SUB_PID" 2>/dev/null
+	fi
+	[ -n "$FIFO" ] && rm -f "$FIFO"
+	exit 0
+}
+
+trim() {
+	printf '%s' "$1" | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'
+}
+
+trim_upper() {
+	# Remove CR, trim leading/trailing whitespace, convert to uppercase
+	trim "$1" | tr 'a-z' 'A-Z'
+}
+
+escape_dq() {
+	# Escape double quotes for Windows cmd / schtasks
+	printf '%s' "$1" | sed 's/"/\\"/g'
+}
+
+resolve_ssh_client() {
+	local pref="$1"
+	local ssh_path
+
+	case "$pref" in
+		dropbear)
+			if [ -x /usr/bin/dbclient ]; then
+				echo "dropbear:/usr/bin/dbclient"
+				return 0
+			fi
+			;;
+		openssh)
+			if [ -x /usr/bin/ssh ]; then
+				echo "openssh:/usr/bin/ssh"
+				return 0
+			fi
+			;;
+	esac
+
+	# Auto-detection: check whether /usr/bin/ssh is a symlink to dropbear
+	if [ -x /usr/bin/ssh ]; then
+		ssh_path="$(readlink -f /usr/bin/ssh 2>/dev/null || echo /usr/bin/ssh)"
+		case "$ssh_path" in
+			*dropbear*)
+				echo "dropbear:/usr/bin/ssh"
+				return 0
+				;;
+			*)
+				echo "openssh:/usr/bin/ssh"
+				return 0
+				;;
+		esac
+	fi
+
+	if [ -x /usr/bin/dbclient ]; then
+		echo "dropbear:/usr/bin/dbclient"
+		return 0
+	fi
+
+	return 1
+}
+
+wrap_windows_schtask() {
+	local task_name="$1"
+	local tr_val="$2"
+	printf 'schtasks /create /tn "%s" /tr "%s" /sc once /st 00:00 /f /it && schtasks /run /tn "%s" && ping -n 2 127.0.0.1 >nul && schtasks /delete /tn "%s" /f' \
+		"$task_name" "$tr_val" "$task_name" "$task_name"
+}
+
+build_action_command() {
+	local os_type="$1"
+	local mode="$2"
+	local target="$3"
+	local app_args="$4"
+	local act_id="$5"
+	local task_name esc_target esc_args tr_val uri
+
+	target="$(trim "$target")"
+	case "$target" in
+		\"*\")
+			target="${target#\"}"
+			target="${target%\"}"
+			;;
+	esac
+
+	task_name="mqtt2pc_run_${act_id}_$$"
+
+	case "$mode" in
+		raw)
+			printf '%s' "$target"
+			;;
+		steam)
+			case "$target" in
+				*[!0-9]*)
+					case "$target" in
+						steam://*|STEAM://*) uri="$target" ;;
+						*) uri="steam://$target" ;;
+					esac
+					;;
+				'')
+					return 1
+					;;
+				*)
+					uri="steam://rungameid/$target"
+					;;
+			esac
+
+			if [ "$os_type" = "windows" ]; then
+				esc_target="$(escape_dq "$uri")"
+				tr_val="cmd.exe /c start \\\"\\\" \\\"$esc_target\\\""
+				wrap_windows_schtask "$task_name" "$tr_val"
+			else
+				printf 'nohup xdg-open "%s" >/dev/null 2>&1 &' "$uri"
+			fi
+			;;
+		url)
+			case "$target" in
+				http://*|https://*|HTTP://*|HTTPS://*) uri="$target" ;;
+				'') return 1 ;;
+				*) uri="https://$target" ;;
+			esac
+
+			if [ "$os_type" = "windows" ]; then
+				esc_target="$(escape_dq "$uri")"
+				tr_val="cmd.exe /c start \\\"\\\" \\\"$esc_target\\\""
+				wrap_windows_schtask "$task_name" "$tr_val"
+			else
+				printf 'nohup xdg-open "%s" >/dev/null 2>&1 &' "$uri"
+			fi
+			;;
+		app|*)
+			if [ "$os_type" = "windows" ]; then
+				esc_target="$(escape_dq "$target")"
+				tr_val="\\\"$esc_target\\\""
+				if [ -n "$app_args" ]; then
+					esc_args="$(escape_dq "$app_args")"
+					tr_val="$tr_val $esc_args"
+				fi
+				wrap_windows_schtask "$task_name" "$tr_val"
+			else
+				if [ -n "$app_args" ]; then
+					printf 'nohup "%s" %s >/dev/null 2>&1 &' "$target" "$app_args"
+				else
+					printf 'nohup "%s" >/dev/null 2>&1 &' "$target"
+				fi
+			fi
+			;;
+	esac
+}
+
+send_wol() {
+	local sec="$1"
+	local iface mac broadcast retries delay name i
+
+	config_get name "$sec" name "$sec"
+	config_get iface "$sec" iface "br-lan"
+	config_get mac "$sec" mac
+	config_get_bool broadcast "$sec" wol_broadcast 1
+	config_get retries "$sec" wol_retries 3
+	config_get delay "$sec" wol_delay 1
+
+	if [ -z "$iface" ] || [ -z "$mac" ]; then
+		log_info "[$name] Missing iface or mac for WoL"
+		return 1
+	fi
+
+	case "$retries" in ''|*[!0-9]*) retries=1 ;; esac
+	[ "$retries" -lt 1 ] && retries=1
+	case "$delay" in ''|*[!0-9]*) delay=1 ;; esac
+
+	log_info "[$name] Sending WoL to $mac via $iface (retries=$retries, broadcast=$broadcast)"
+
+	i=1
+	while [ "$i" -le "$retries" ]; do
+		if [ "$broadcast" -eq 1 ]; then
+			/usr/bin/etherwake -b -i "$iface" "$mac" || log_info "[$name] WoL attempt $i failed"
+		else
+			/usr/bin/etherwake -i "$iface" "$mac" || log_info "[$name] WoL attempt $i failed"
+		fi
+		[ "$i" -lt "$retries" ] && [ "$delay" -gt 0 ] && sleep "$delay"
+		i=$((i + 1))
+	done
+}
+
+run_ssh_cmd() {
+	local sec="$1"
+	local cmd="$2"
+	local label="$3"
+	local name host port user key pref timeout resolved mode bin
+
+	config_get name "$sec" name "$sec"
+	config_get host "$sec" ssh_host
+	config_get port "$sec" ssh_port 22
+	config_get user "$sec" ssh_user
+	config_get key "$sec" ssh_key
+	config_get pref "$sec" ssh_client auto
+	config_get timeout "$sec" ssh_timeout 5
+
+	if [ -z "$host" ] || [ -z "$user" ] || [ -z "$cmd" ]; then
+		log_info "[$name] Missing ssh_host, ssh_user, or command for '$label'"
+		return 1
+	fi
+
+	resolved="$(resolve_ssh_client "$pref")"
+	if [ -z "$resolved" ]; then
+		log_info "[$name] No SSH client (dbclient/ssh) found"
+		return 1
+	fi
+
+	mode="${resolved%%:*}"
+	bin="${resolved#*:}"
+	case "$port" in ''|*[!0-9]*) port=22 ;; esac
+	case "$timeout" in ''|*[!0-9]*) timeout=5 ;; esac
+
+	log_info "[$name] Executing '$label' on $user@$host:$port ($mode)"
+	log_debug "[$name] Command: $cmd"
+
+	if [ "$mode" = "dropbear" ]; then
+		set -- "$bin" -y -p "$port"
+		[ -n "$key" ] && set -- "$@" -i "$key"
+		set -- "$@" "$user@$host" "$cmd"
+
+		if command -v timeout >/dev/null 2>&1 && [ "$timeout" -gt 0 ]; then
+			HOME=/root timeout "$timeout" "$@" >/dev/null 2>&1
+		else
+			HOME=/root "$@" >/dev/null 2>&1
+		fi
+	else
+		set -- "$bin" -p "$port" \
+			-o BatchMode=yes \
+			-o StrictHostKeyChecking=accept-new \
+			-o ConnectTimeout="$timeout"
+		[ -n "$key" ] && set -- "$@" -i "$key"
+		set -- "$@" "$user@$host" "$cmd"
+		HOME=/root "$@" >/dev/null 2>&1
+	fi
+
+	if [ $? -ne 0 ]; then
+		log_info "[$name] Command '$label' failed or timed out"
+		return 1
+	fi
+	log_debug "[$name] Command '$label' finished successfully"
+	return 0
+}
+
+MATCHED_ACTION_CMD=""
+MATCHED_ACTION_NAME=""
+
+check_custom_action() {
+	local act="$1"
+	local target_pc="$2"
+	local req_cmd="$3"
+	local enabled pc_ref payload act_payload act_name act_cmd act_args act_mode os_type
+
+	[ -n "$MATCHED_ACTION_CMD" ] && return 0
+
+	config_get_bool enabled "$act" enabled 1
+	[ "$enabled" -eq 1 ] || return 0
+
+	config_get pc_ref "$act" pc
+	[ "$pc_ref" = "$target_pc" ] || return 0
+
+	config_get act_payload "$act" payload
+	[ -n "$act_payload" ] || return 0
+	payload="$(trim_upper "$act_payload")"
+
+	if [ "$req_cmd" = "$payload" ] || [ "$req_cmd" = "RUN:$payload" ]; then
+		config_get act_name "$act" name "$act"
+		config_get act_mode "$act" mode "app"
+		config_get act_cmd "$act" command
+		config_get act_args "$act" args ""
+		[ -n "$act_cmd" ] || return 0
+
+		config_get os_type "$target_pc" os_type "windows"
+		MATCHED_ACTION_CMD="$(build_action_command "$os_type" "$act_mode" "$act_cmd" "$act_args" "$act")"
+		MATCHED_ACTION_NAME="$act_name"
+	fi
+}
+
+dispatch_pc_command() {
+	local sec="$1"
+	local raw_payload="$2"
+	local cmd name custom_cmd
+
+	cmd="$(trim_upper "$raw_payload")"
+	config_get name "$sec" name "$sec"
+	log_debug "[$name] Received payload='$raw_payload' normalized='$cmd'"
+
+	case "$cmd" in
+		ON|WAKE)
+			send_wol "$sec"
+			;;
+		OFF|SHUTDOWN)
+			config_get custom_cmd "$sec" shutdown_cmd
+			run_ssh_cmd "$sec" "$custom_cmd" "shutdown"
+			;;
+		OFF_FORCE|FORCE_OFF)
+			config_get custom_cmd "$sec" force_shutdown_cmd
+			run_ssh_cmd "$sec" "$custom_cmd" "force_shutdown"
+			;;
+		REBOOT|RESTART)
+			config_get custom_cmd "$sec" reboot_cmd
+			run_ssh_cmd "$sec" "$custom_cmd" "reboot"
+			;;
+		SLEEP|SUSPEND)
+			config_get custom_cmd "$sec" sleep_cmd
+			run_ssh_cmd "$sec" "$custom_cmd" "sleep"
+			;;
+		LOCK)
+			config_get custom_cmd "$sec" lock_cmd
+			run_ssh_cmd "$sec" "$custom_cmd" "lock"
+			;;
+		*)
+			MATCHED_ACTION_CMD=""
+			MATCHED_ACTION_NAME=""
+			config_foreach check_custom_action action "$sec" "$cmd"
+			if [ -n "$MATCHED_ACTION_CMD" ]; then
+				run_ssh_cmd "$sec" "$MATCHED_ACTION_CMD" "action:$MATCHED_ACTION_NAME"
+			else
+				log_debug "[$name] Unknown payload: $cmd"
+			fi
+			;;
+	esac
+}
+
+handle_topic_match() {
+	local sec="$1"
+	local msg_topic="$2"
+	local payload="$3"
+	local enabled pc_topic
+
+	config_get_bool enabled "$sec" enabled 1
+	[ "$enabled" -eq 1 ] || return 0
+
+	config_get pc_topic "$sec" topic
+	[ "$pc_topic" = "$msg_topic" ] || return 0
+
+	# Run asynchronously so an unreachable PC never blocks WoL or other PCs
+	( dispatch_pc_command "$sec" "$payload" ) &
+}
+
+collect_topic() {
+	local sec="$1"
+	local enabled pc_topic
+
+	config_get_bool enabled "$sec" enabled 1
+	[ "$enabled" -eq 1 ] || return 0
+
+	config_get pc_topic "$sec" topic
+	[ -n "$pc_topic" ] || return 0
+
+	TOPICS_COUNT=$((TOPICS_COUNT + 1))
+	TOPIC_ARGS="$TOPIC_ARGS
+$pc_topic"
+}
+
+run_daemon() {
+	local host port user pass client_id keepalive
+	local backoff start_ts elapsed line msg_topic payload topic_item
+
+	trap cleanup INT TERM EXIT
+
+	while :; do
+		command -v config_clear >/dev/null 2>&1 && config_clear
+		config_load mqtt2pc
+		config_get host mqtt host
+		config_get port mqtt port 1883
+		config_get user mqtt username
+		config_get pass mqtt password
+		config_get client_id mqtt client_id "openwrt-mqtt2pc"
+		config_get keepalive mqtt keepalive 60
+		config_get_bool DEBUG mqtt debug 0
+
+		if [ -z "$host" ]; then
+			log_info "Broker host is not configured; waiting 15s"
+			sleep 15
+			continue
+		fi
+
+		case "$port" in ''|*[!0-9]*) port=1883 ;; esac
+		case "$keepalive" in ''|*[!0-9]*) keepalive=60 ;; esac
+
+		TOPICS_COUNT=0
+		TOPIC_ARGS=""
+		config_foreach collect_topic pc
+
+		if [ "$TOPICS_COUNT" -eq 0 ]; then
+			log_info "No enabled PC topics configured; waiting 15s"
+			sleep 15
+			continue
+		fi
+
+		set -- -h "$host" -p "$port" -k "$keepalive" -v -R
+		[ -n "$client_id" ] && set -- "$@" -i "$client_id"
+		[ -n "$user" ] && set -- "$@" -u "$user"
+		[ -n "$pass" ] && set -- "$@" -P "$pass"
+
+		IFS='
+'
+		for topic_item in $TOPIC_ARGS; do
+			[ -n "$topic_item" ] && set -- "$@" -t "$topic_item"
+		done
+		unset IFS
+
+		FIFO="/tmp/mqtt2pc.$$.fifo"
+		rm -f "$FIFO"
+		mkfifo "$FIFO" || {
+			log_info "Failed to create FIFO $FIFO"
+			sleep 5
+			continue
+		}
+
+		backoff=${backoff:-5}
+		start_ts="$(date +%s)"
+		log_info "Connecting to MQTT broker $host:$port ($TOPICS_COUNT topic(s))"
+
+		/usr/bin/mosquitto_sub "$@" >"$FIFO" 2>/dev/null &
+		SUB_PID=$!
+
+		while IFS= read -r line; do
+			[ -n "$line" ] || continue
+			msg_topic="${line%% *}"
+			payload="${line#* }"
+			[ "$msg_topic" = "$line" ] && continue
+			config_foreach handle_topic_match pc "$msg_topic" "$payload"
+		done <"$FIFO"
+
+		wait "$SUB_PID" 2>/dev/null
+		SUB_PID=""
+		rm -f "$FIFO"
+		FIFO=""
+
+		elapsed=$(( $(date +%s) - start_ts ))
+		if [ "$elapsed" -ge 30 ]; then
+			backoff=5
+		fi
+
+		log_info "MQTT connection ended after ${elapsed}s; retrying in ${backoff}s"
+		sleep "$backoff"
+
+		if [ "$backoff" -lt 60 ]; then
+			backoff=$((backoff * 2))
+			[ "$backoff" -gt 60 ] && backoff=60
+		fi
+	done
+}
+
+case "${1:-}" in
+	test)
+		if [ -z "${2:-}" ] || [ -z "${3:-}" ]; then
+			echo "Usage: $0 test <pc_section> <payload>"
+			exit 1
+		fi
+		DEBUG=1
+		TEST_MODE=1
+		config_load mqtt2pc
+		dispatch_pc_command "$2" "$3"
+		;;
+	*)
+		run_daemon
+		;;
+esac

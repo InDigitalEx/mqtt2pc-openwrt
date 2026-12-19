@@ -63,7 +63,7 @@ return view.extend({
 		/* ===== Компьютеры ===== */
 		s = m.section(form.GridSection, 'pc', _('Компьютеры'),
 			_('Встроенные команды (регистр не важен): ON/WAKE, OFF/SHUTDOWN, OFF_FORCE, REBOOT/RESTART, SLEEP/SUSPEND, LOCK.'));
-		s.anonymous = false;
+		s.anonymous = true;
 		s.addremove = true;
 		s.sortable = true;
 		s.modaltitle = _('Настройка компьютера');
@@ -187,7 +187,7 @@ return view.extend({
 		/* ===== Пользовательские действия / запуск приложений ===== */
 		s = m.section(form.GridSection, 'action', _('Запуск программ, Steam и URL'),
 			_('На Windows режимы «Программа», «Steam» и «URL» автоматически запускаются на рабочем столе через schtasks /it, а SSH сразу закрывается.'));
-		s.anonymous = false;
+		s.anonymous = true;
 		s.addremove = true;
 		s.sortable = true;
 		s.modaltitle = _('Настройка команды запуска');
